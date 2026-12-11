@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # Configure (desktop). Defaults to Release when no build type is given.
 cmake -S . -B build
 
-# Develop against the sibling render3d checkout instead of the pinned remote commit
+# Develop against the sibling render3d checkout instead of the remote master branch
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_RENDER3D=../render3d
 
 # Build
@@ -68,7 +68,7 @@ Key packages: `libx11-dev` (X11 core), `libxrandr-dev` (display config), `libxcu
 
 A software 3D renderer (no GPU/OpenGL). The project is split in two:
 
-- **render3d** (separate repo, `https://github.com/m-alcu/render3d`, pulled with FetchContent and pinned to a commit in `CMakeLists.txt`; a local checkout usually sits at `../render3d`) — the renderer: math, ECS, rasterizer, effects, shadows, backgrounds. Pure compute: it performs **no file I/O**. Headers are included as `<render3d/...>` and everything is in `namespace render3d`.
+- **render3d** (separate repo, `https://github.com/m-alcu/render3d`, pulled with FetchContent from its `master` branch (`GIT_TAG master` in `CMakeLists.txt`); a local checkout usually sits at `../render3d`) — the renderer: math, ECS, rasterizer, effects, shadows, backgrounds. Pure compute: it performs **no file I/O**. Headers are included as `<render3d/...>` and everything is in `namespace render3d`.
 - **3DEngine** (this repo) — the application: SDL3 window, Dear ImGui UI, input, and all asset loading (images, OBJ/ASC models, YAML scenes) that it injects into render3d.
 
 ### Application (`src/`)
@@ -183,7 +183,7 @@ The scene's background comes from its YAML. Once the user picks a background in 
 ## Dependencies
 
 - SDL3 `release-3.4.0` (FetchContent)
-- render3d (FetchContent, pinned commit)
+- render3d (FetchContent, `master` branch)
 - Google Test v1.14.0 (FetchContent, tests only)
 - Vendored in `src/vendor/`: Dear ImGui (+ SDL3/SDL_Renderer backends), stb_image, tinyobjloader, tiny_yaml (minimal YAML parser; its `YAML::Exception` derives from `std::runtime_error`)
 - C++17

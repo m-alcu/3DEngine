@@ -28,13 +28,14 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(SDL3)
 
 # render3d — the software rendering library (extracted from this project).
-# Pinned to a commit so builds are reproducible; bump GIT_TAG to update.
+# Tracks the master branch: every configure fetches the latest render3d
+# (needs network access). Set GIT_TAG to a commit hash to pin a version.
 # To develop against the sibling checkout instead, configure with:
 #   cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_RENDER3D=../render3d
 FetchContent_Declare(
     render3d
     GIT_REPOSITORY https://github.com/m-alcu/render3d.git
-    GIT_TAG 37d8efac71c065332fd9abaedb8142e55be71015
+    GIT_TAG master
 )
 FetchContent_MakeAvailable(render3d)
 
