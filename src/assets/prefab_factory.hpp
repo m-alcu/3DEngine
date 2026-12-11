@@ -23,8 +23,11 @@ namespace PrefabFactory {
     void buildIcosahedron(MeshComponent& mesh, MaterialComponent& material);
     void buildTest(MeshComponent& mesh, MaterialComponent& material);
 
+    // Returns true if the file provided vertex normals. Throws
+    // std::runtime_error if the file cannot be parsed.
     bool buildObj(const std::string& filename, MeshComponent& mesh,
                   MaterialComponent& material, TransformComponent& transform);
+    // Throws std::runtime_error if the file cannot be opened.
     void buildAsc(const std::string& filename, MeshComponent& mesh,
                   MaterialComponent& material);
 

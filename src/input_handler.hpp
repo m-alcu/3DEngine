@@ -4,7 +4,10 @@
 #include <render3d/scene.hpp>
 #include "vendor/imgui/imgui.h"
 #include "vendor/imgui/imgui_impl_sdl3.h"
+#include "viewport.hpp"
 #include <SDL3/SDL.h>
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <render3d/effects/vertex_shaders.hpp>
@@ -14,11 +17,14 @@ using namespace render3d;
 
 class InputHandler {
 public:
-  InputHandler(SDL_Window* win, std::map<int, bool>& keyMap)
-      : window(win), keys(keyMap) {}
+  InputHandler(SDL_Window* win, SDL_Renderer* ren, std::map<int, bool>& keyMap)
+      : window(win), renderer(ren), keys(keyMap) {}
 
-  // Process keyboard input for camera movement (Descent-style 6DOF)
-  void processKeyboardInput(std::unique_ptr<Scene>& scene) {
+  // Process keyboard input for camera movement (Descent-style 6DOF).
+  // dt is the frame time in seconds; tuning constants (speed, sensitivity,
+  // eagerness) are expressed per 60 Hz frame so the feel is unchanged at 60 FPS
+  // and stays the same at any other frame rate.
+  void processKeyboardInput(std::unique_ptr<Scene>& scene, float dt) {
     auto pressed = [&](int key) { auto it = keys.find(key); return it != keys.end() && it->second; };
 
     bool up    = pressed(SDLK_UP)    || pressed(SDLK_KP_8);
@@ -38,23 +44,22 @@ public:
     if (scene->orbiting) {
       scene->camera.forward = smath::normalize(scene->camera.orbitTarget - scene->camera.pos);
     } else {
-      rotationMomentum.x =
-          rotationMomentum.x * (1.0f - scene->camera.eagerness) +
-          pitchInput * scene->camera.eagerness;
-      rotationMomentum.y =
-          rotationMomentum.y * (1.0f - scene->camera.eagerness) +
-          yawInput * scene->camera.eagerness;
-      rotationMomentum.z =
-          rotationMomentum.z * (1.0f - scene->camera.eagerness) +
-          rollInput * scene->camera.eagerness;
-      movementMomentum =
-          movementMomentum * (1.0f - scene->camera.eagerness) +
-          scene->camera.forward * moveInput * scene->camera.eagerness;
+      constexpr float kReferenceFps = 60.0f;
+      const float frames = dt * kReferenceFps;
+      const float eagerness = std::clamp(scene->camera.eagerness, 0.0f, 1.0f);
+      // Exponential smoothing factor equivalent to `eagerness` per 60 Hz frame.
+      const float alpha = 1.0f - std::pow(1.0f - eagerness, frames);
 
-      scene->camera.pitch -= rotationMomentum.x;
-      scene->camera.yaw -= rotationMomentum.y;
-      scene->camera.roll += rotationMomentum.z;
-      scene->camera.pos += movementMomentum;
+      rotationMomentum.x += (pitchInput - rotationMomentum.x) * alpha;
+      rotationMomentum.y += (yawInput - rotationMomentum.y) * alpha;
+      rotationMomentum.z += (rollInput - rotationMomentum.z) * alpha;
+      movementMomentum =
+          movementMomentum + (scene->camera.forward * moveInput - movementMomentum) * alpha;
+
+      scene->camera.pitch -= rotationMomentum.x * frames;
+      scene->camera.yaw -= rotationMomentum.y * frames;
+      scene->camera.roll += rotationMomentum.z * frames;
+      scene->camera.pos += movementMomentum * frames;
 
       float cosPitch = std::cos(scene->camera.pitch);
       float sinPitch = std::sin(scene->camera.pitch);
@@ -77,7 +82,10 @@ public:
         keys[SDLK_ESCAPE] = true;
         break;
       case SDL_EVENT_KEY_DOWN:
-        keys[ev.key.key] = true;
+        // Keys typed into ImGui widgets must not move the camera or quit.
+        if (!ImGui::GetIO().WantCaptureKeyboard) {
+          keys[ev.key.key] = true;
+        }
         break;
       case SDL_EVENT_KEY_UP:
         keys[ev.key.key] = false;
@@ -108,6 +116,7 @@ private:
   using PickVertex = vertex::Flat;
 
   SDL_Window* window;
+  SDL_Renderer* renderer;
   std::map<int, bool>& keys;
   float lastMouseX = 0;
   float lastMouseY = 0;
@@ -120,6 +129,11 @@ private:
       // Respect ImGui focus: do not orbit if ImGui wants the mouse
       if (!ImGui::GetIO().WantCaptureMouse) {
         scene->orbiting = true;
+        // The camera may have moved since the orbit was last set up: start
+        // the orbit from where the camera is now instead of jumping back.
+        syncOrbitWithCamera(*scene);
+        rotationMomentum = slib::vec3{0.0f, 0.0f, 0.0f};
+        movementMomentum = slib::vec3{0.0f, 0.0f, 0.0f};
         SDL_GetMouseState(&lastMouseX, &lastMouseY);
         SDL_SetWindowRelativeMouseMode(window, true);
       }
@@ -132,21 +146,38 @@ private:
     }
   }
 
-  void pickSolid(const SDL_Event& ev, std::unique_ptr<Scene>& scene) {
-    int windowW = 0;
-    int windowH = 0;
-    SDL_GetWindowSizeInPixels(window, &windowW, &windowH);
+  static void syncOrbitWithCamera(Scene& scene) {
+    // setOrbitFromCurrent divides by the distance to the target.
+    if (smath::distance(scene.camera.pos - scene.camera.orbitTarget) > 1e-4f) {
+      scene.camera.setOrbitFromCurrent();
+    }
+  }
 
-    if (windowW <= 0 || windowH <= 0) {
+  void pickSolid(const SDL_Event& ev, std::unique_ptr<Scene>& scene) {
+    // Mouse events are in window coordinates (points); the frame is drawn in
+    // render-output pixels, letterboxed. Convert points -> pixels -> scene.
+    int windowW = 0, windowH = 0;
+    int outW = 0, outH = 0;
+    SDL_GetWindowSize(window, &windowW, &windowH);
+    if (!SDL_GetCurrentRenderOutputSize(renderer, &outW, &outH) ||
+        windowW <= 0 || windowH <= 0 || outW <= 0 || outH <= 0) {
       return;
+    }
+
+    const SDL_FRect view = letterboxRect(outW, outH, scene->screen.width,
+                                         scene->screen.height);
+    const float px = ev.button.x * outW / windowW - view.x;
+    const float py = ev.button.y * outH / windowH - view.y;
+    if (px < 0.0f || py < 0.0f || px >= view.w || py >= view.h) {
+      return; // clicked on the letterbox bars
     }
 
     // Convert mouse to 16.16 fixed-point in scene coordinates
     constexpr int32_t FP = 65536; // 1<<16
     int32_t mouseXFP = static_cast<int32_t>(
-        (ev.button.x * scene->screen.width / windowW + 0.5f) * FP);
+        (px * scene->screen.width / view.w + 0.5f) * FP);
     int32_t mouseYFP = static_cast<int32_t>(
-        (ev.button.y * scene->screen.height / windowH + 0.5f) * FP);
+        (py * scene->screen.height / view.h + 0.5f) * FP);
 
     // Pick radius in 16.16 fixed-point (28 pixels)
     constexpr int64_t pickRadiusFP = 28 * FP;
@@ -191,6 +222,9 @@ private:
 
   void handleMouseWheel(const SDL_Event& ev, std::unique_ptr<Scene>& scene) {
     if (!ImGui::GetIO().WantCaptureMouse) {
+      if (!scene->orbiting) {
+        syncOrbitWithCamera(*scene);
+      }
       float zoomStep = 0.9f;
       if (ev.wheel.y > 0)
         scene->camera.orbitRadius *= zoomStep;

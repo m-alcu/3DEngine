@@ -8,3 +8,4 @@ build-msvc
 .claude
 CMakeSettings.json
 tmp*
+imgui.ini

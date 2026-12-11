@@ -5,43 +5,40 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build Commands
 
 ```bash
-# Configure (desktop)
+# Configure (desktop). Defaults to Release when no build type is given.
 cmake -S . -B build
+
+# Develop against the sibling render3d checkout instead of the pinned remote commit
+cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_RENDER3D=../render3d
 
 # Build
 cmake --build build
 
 # Run (from repo root for resources/ path resolution)
 ./build/bin/3DEngine
-
-# WebAssembly build (requires Emscripten SDK)
-emcmake cmake -S . -B build-wasm -DCMAKE_BUILD_TYPE=Release
-cmake --build build-wasm
 ```
 
-The binary must be run from the repository root so relative paths to `resources/` work correctly.
+The binary must be run from the repository root: `resources/` and `resources/scenes` are relative paths (`RES_PATH` / `SCENES_PATH` in `render3d/constants.hpp`). If no scene can be loaded, the app exits with an error. A post-build step also copies `resources/` next to the binary (only changed files).
+
+Our own sources compile with `-Wall -Wextra` (`/W4` on MSVC); third-party code in `src/vendor/` is compiled with warnings disabled. Keep the build warning-free.
+
+**WebAssembly:** `src/application.cpp` supports Emscripten through `src/emscripten_mainloop_stub.h`, but `CMakeLists.txt` has no Emscripten-specific setup (resource preloading, SDL port flags), so the WASM build is not functional yet.
 
 ## Testing
 
-Unit tests use Google Test (fetched automatically via CMake FetchContent).
+Unit tests use Google Test (fetched via FetchContent).
 
 ```bash
-# Build tests (included by default)
-cmake --build build --target test_math --config Release
-
-# Run tests directly
-./build/bin/Release/test_math.exe   # Windows
-./build/bin/test_math               # Linux/macOS
-
-# Run via CTest
-cd build && ctest -C Release --output-on-failure
+cmake --build build --target test_ecs
+./build/bin/test_ecs                       # Linux/macOS
+cd build && ctest --output-on-failure      # via CTest
 
 # Disable tests during configuration
 cmake -S . -B build -DBUILD_TESTS=OFF
 ```
 
-Test files are in `tests/`. Current test coverage:
-- `test_math.cpp` - Tests for math library (slib vectors/matrices, smath transforms)
+- `tests/test_ecs.cpp` — app-side asset code (`PrefabFactory`: primitives, OBJ loading) against the render3d library. Fixture: `tests/fixtures/triangle.obj`.
+- Math, transform and core ECS tests (`test_math`, `test_transform`, `test_ecs`) live in the render3d repository.
 
 ## Raspberry Pi / Linux Dependencies
 
@@ -69,139 +66,115 @@ Key packages: `libx11-dev` (X11 core), `libxrandr-dev` (display config), `libxcu
 
 ## Architecture Overview
 
-This is a software 3D rendering engine (no GPU/OpenGL) using SDL3 for windowing and pixel buffer display, Dear ImGui for the UI, and a custom software rasterizer.
+A software 3D renderer (no GPU/OpenGL). The project is split in two:
 
-### Core Rendering Pipeline
+- **render3d** (separate repo, `https://github.com/m-alcu/render3d`, pulled with FetchContent and pinned to a commit in `CMakeLists.txt`; a local checkout usually sits at `../render3d`) — the renderer: math, ECS, rasterizer, effects, shadows, backgrounds. Pure compute: it performs **no file I/O**. Headers are included as `<render3d/...>` and everything is in `namespace render3d`.
+- **3DEngine** (this repo) — the application: SDL3 window, Dear ImGui UI, input, and all asset loading (images, OBJ/ASC models, YAML scenes) that it injects into render3d.
 
-1. **Scene** (`src/scene.hpp`) - Container holding solids, camera, lights, pixel buffer, z-buffer, and projection/view matrices. Derived scene classes (in `src/scenes/`) configure specific demo scenes.
+### Application (`src/`)
 
-2. **Solid** (`src/objects/solid.hpp`) - Abstract base class for 3D objects. Stores vertex data, face data, normals, materials. Derived classes (Torus, Cube, Icosahedron, etc.) implement `loadVertices()` and `loadFaces()`.
+| File | Role |
+|------|------|
+| `main.cpp`, `application.{hpp,cpp}` | `Application`: init, main loop (`processInput → UI → scene update → render → present`). Computes frame `dt` from `SDL_GetTicksNS` (clamped to 0.1 s). |
+| `platform_resources.hpp` | RAII wrappers: `SdlContext`, `SdlWindow`, `SdlRenderer`, `SdlTexture`, `ImguiContext`. |
+| `app_config.hpp` / `app_state.hpp` | Static config (title, `SCREEN_WIDTH`x`SCREEN_HEIGHT` frame, window scale) and mutable state (current scene, keys, user background override, last scene-load error). |
+| `input_handler.hpp` | Keyboard camera, mouse orbit/zoom/picking. |
+| `scene_ui.hpp` | ImGui panels; `SceneUI::tryLoadScene` (the only way to switch scenes). |
+| `viewport.hpp` | `letterboxRect()` — where the frame is drawn in the window; shared by presentation and picking. |
+| `scenes/scene_factory.*` | Scans `resources/scenes/*.yaml` (sorted by filename) and creates scenes by index. |
+| `scenes/scene_loader.*` | YAML → `Scene` (entities + components). |
+| `assets/prefab_factory.*` | Builds meshes/materials: cube, plane, torus, knot, world, amiga, tetrakis, icosahedron, test, OBJ, ASC. |
+| `assets/texture_loader.*`, `cubemap_loader.hpp`, `background_factory.*` | Image loading (stb_image) and background construction. |
 
-3. **RenderSystem** (`src/ecs/RenderSystem.hpp`, `src/renderSystem.hpp`) - Dispatches rendering based on shading mode. Owns multiple `Rasterizer<Effect>` instances.
+Frame presentation: render3d writes ARGB8888 pixels into `scene->pixels`; the app uploads them to a streaming SDL texture (nearest-neighbour scaling) and draws it letterboxed so the aspect ratio is preserved, then draws ImGui on top.
 
-4. **Rasterizer** (`src/rasterizer.hpp`) - Template class parameterized by Effect type. Handles:
-   - Transform matrix calculation (model -> world)
-   - Vertex processing via Effect's vertex shader
-   - Face visibility (backface culling)
-   - Polygon clipping (Sutherland-Hodgman)
-   - Scanline rasterization with z-buffer
+### render3d (library)
 
-5. **Effects** (`src/effects/`) - Each effect defines a `Vertex` struct plus `VertexShader`, `GeometryShader`, `PixelShader` classes:
-   - `FlatEffect` - Per-face flat shading
-   - `GouraudEffect` - Per-vertex lighting interpolated
-   - `PhongEffect` / `BlinnPhongEffect` - Per-pixel lighting
-   - `Textured*Effect` variants - Add texture sampling
+- **Scene** (`scene.hpp`) — entities + `Registry`, camera, pixel buffer, background, scene flags (`shadowsEnabled`, `blinnPhong`, `pcfRadius`, `useCubemapShadows`, `depthSortEnabled`, `showAxes`, ...). `setup()` points the camera orbit at the first entity; `update(dt)` runs orbits, rotations, transforms, light sync and shadow-map allocation.
+- **ECS** (`ecs/`) — `Entity`, `ComponentStore<T>`, `Registry` with components `Transform`, `Mesh`, `Material`, `Render` (shading mode), `Light`, `Shadow`, `Name`, and stateless systems (`TransformSystem`, `MeshSystem`, `MaterialSystem`, `LightSystem`, `ShadowSystem`).
+- **Renderer** (`renderer.hpp`) — owns one `Rasterizer<Effect>` per `Shading` mode plus a shadow rasterizer. Per frame: clear z-buffer, shadow pass per light, background, then each entity with the rasterizer for its `RenderComponent::shading`.
+- **Rasterizer** (`rasterizer/`) — model→world transform, vertex shading, backface culling, Sutherland-Hodgman clipping, scanline rasterization with z-buffer.
+- **Effects** (`effects/`) — each defines a vertex type plus vertex/geometry/pixel shaders: Flat, Gouraud, Phong (Blinn-Phong specular via `scene.blinnPhong`), textured variants, EnvironmentMap, shadow.
+- **Projection** (`projection.hpp`) — clip → screen in 16.16 fixed point (`p_x`, `p_y`); also used by mouse picking.
+- **Backgrounds** (`backgrounds/`) — Desert, Image PNG, Twister, Skybox (cubemap), HDR Panorama. Constructed by the app's `BackgroundFactory` and injected with `scene.setBackground()`.
+- Math: `slib.hpp` (vec2/3/4, mat4), `smath.hpp` (perspective, lookAt, rotation, normalize, ...).
 
-### Math Library
+### Shading modes
 
-- `slib.hpp` / `slib.cpp` - Custom vector (vec2, vec3, vec4) and matrix (mat4) types with operator overloads
-- `smath.hpp` / `smath.cpp` - Transform functions: `perspective()`, `lookAt()`, `fpsview()`, `rotation()`, `scale()`, `translation()`, texture sampling
+`Shading` enum: Wireframe, Flat, Gouraud, Phong, TexturedFlat, TexturedGouraud, TexturedPhong, EnvironmentMap. Selectable per solid in the UI. Blinn-Phong is not a separate mode: it is a scene-wide flag that switches the Phong specular term.
 
-### Key Patterns
+### Lighting and shadows
 
-- **Factory pattern**: `SceneFactory` and `BackgroundFactory` create scene/background instances by enum type
-- **Effect-based rasterization**: Shading is selected at runtime by switching which `Rasterizer<Effect>` draws each solid
-- **Scanline rasterization**: Polygons are drawn using edge-walking slopes (`src/slope.hpp`) and per-pixel z-buffer tests
+Any entity with a `LightComponent` (Directional, Point or Spot: color, intensity, direction, radius, inner/outer cutoff) is a light; its position comes from its transform. Each light also gets a `ShadowComponent` with its own shadow map (cubemap shadows optional for point lights) and PCF filtering (radius 0/1/2). ImGui exposes shadows on/off, PCF radius, shadow map overlay, cubemap shadows, cube slope bias and per-light intensity.
 
-### Shading Modes
+## Scene YAML format
 
-Selectable via ImGui combo: Wireframe, Flat, Gouraud, Phong, Blinn-Phong, plus textured variants of each.
+Scenes live in `resources/scenes/*.yaml` and appear in the "Scene" combo by filename. Load errors (unknown type, malformed YAML, unreadable OBJ/ASC) throw `std::runtime_error`; the app catches them, keeps the current scene and shows the error in red in the UI.
 
-Each shading mode is implemented as an Effect class with three pipeline stages:
-
-1. **VertexShader** - Transforms object vertices to world space, computes NDC coordinates, calculates rotated normals, and projects to screen coordinates.
-
-2. **GeometryShader** - Recalculates broken vertices that result from clipping (polygons can gain vertices when clipped against the view frustum).
-
-3. **PixelShader** - Per-pixel calculations specific to the shading mode (lighting, shadows, texture sampling).
-
-### Lighting System
-
-The engine supports multiple dynamic light sources. Any `Solid` can act as a light source by setting `lightSourceEnabled = true`.
-
-**Light properties** (`src/light.hpp`):
-- `LightType` - Directional, Point, or Spot
-- `color` - RGB light color
-- `intensity` - Light brightness multiplier
-- `position` - World position (for Point/Spot lights)
-- `direction` - Light direction (for Directional/Spot lights)
-- Attenuation parameters for distance falloff
-
-**Multi-light rendering**:
-- Scene provides `lightSources()` method returning a C++20 filtered view of all light-source solids
-- PixelShaders iterate over all light sources and accumulate color contributions
-- Each light's contribution includes diffuse, specular (for Phong/BlinnPhong), attenuation, and shadow factors
-
-### Shadow Mapping
-
-Each light-source solid maintains its own shadow map for shadow calculations.
-
-**Key components**:
-- `ShadowMap` (`src/ShadowMap.hpp`) - Depth buffer rendered from light's perspective
-- `Solid::shadowMap` - Each light-source solid owns a `std::shared_ptr<ShadowMap>`
-- `RenderSystem::renderShadowPass()` - Renders depth from each light source before main rendering
-
-**Shadow rendering flow**:
-1. For each solid with `lightSourceEnabled`, build light matrices and render scene depth to its shadow map
-2. During main rendering, PixelShaders sample shadow maps to determine shadow factor per light
-3. PCF (Percentage Closer Filtering) support with configurable radius for soft shadow edges
-
-**ImGui controls**:
-- Toggle shadows on/off
-- PCF radius selection (Off, 3x3, 5x5)
-- Shadow map debug overlay display
-- Per-solid light intensity slider (when solid is a light source)
-
-### Skybox / Cubemap Background
-
-The engine supports cubemap skyboxes as a background type. A `CubeMap` class (`src/cubemap.hpp`) holds 6 face textures and samples them by 3D direction. The `Skybox` background (`src/backgrounds/skybox.hpp`) ray-marches each pixel through the inverse view rotation to sample the cubemap, with caching to skip re-rendering when the camera orientation hasn't changed.
-
-**Face naming convention**: Faces use axis labels (px, nx, py, ny, pz, nz) corresponding to +X, -X, +Y, -Y, +Z, -Z directions.
-
-**YAML configuration**:
 ```yaml
 scene:
-  background: skybox
-  skybox:
-    px: "resources/skybox/px.png"
-    nx: "resources/skybox/nx.png"
-    py: "resources/skybox/py.png"
-    ny: "resources/skybox/ny.png"
-    pz: "resources/skybox/pz.png"
-    nz: "resources/skybox/nz.png"
+  name: "Shadow Point Test"
+  shadows_enabled: true
+  use_cubemap_shadows: true
+  pcf_radius: 1                 # 0, 1 (3x3), 2 (5x5)
+  depth_sort_enabled: true
+  show_axes: false
+  blinn_phong: false            # scene-wide Blinn-Phong specular
+  background: desert            # desert | image_png | twister | skybox | hdr_panorama
+  skybox:                       # optional, for background: skybox
+    px: "resources/skybox/1/px.png"   # also nx, py, ny, pz, nz (+X, -X, +Y, -Y, +Z, -Z)
+  hdr_panorama:                 # optional, for background: hdr_panorama
+    path: "resources/hdrs/HDR_artificial_planet.hdr"
+
+  camera:
+    position: [50.0, 100.0, 100.0]
+    pitch: 0.0                  # also yaw, roll, forward, z_near, z_far,
+                                # view_angle, speed, eagerness, sensitivity
+
+  solids:
+    - type: icosahedron         # cube | plane | torus | knot | world | amiga | tetrakis
+                                # | icosahedron | test | obj_loader | asc_loader
+      name: "Light"             # default for loaders: file stem
+      position: [0.0, 0.0, -400.0]
+      angles: [0.0, 0.0, 0.0]   # degrees
+      zoom: 0.2
+      shading: flat             # wireframe | flat | gouraud | phong | textured_flat
+                                # | textured_gouraud | textured_phong
+                                # (blinn_phong / textured_blinn_phong = phong + scene blinn_phong)
+      rotation_enabled: false
+      rotation_speed: [0.5, 0.5]
+      emissive_color: [1.0, 0.0, 0.0]
+      light:
+        type: point             # directional | point | spot
+        color: [1.0, 0.0, 0.0]
+        intensity: 4.0
+      orbit:
+        center: [0.0, 0.0, -400.0]
+        radius: 400.0
+        plane_normal: [1.0, 0.0, 0.0]
+        omega: 1.0471975        # rad/s
+        initial_phase: 0.0
 ```
 
-When no `skybox` node is provided, the default constructor loads from `resources/skybox/{px,nx,py,ny,pz,nz}.png`.
+Type-specific keys: `file` (obj_loader, asc_loader), `size` (plane, half-extent), `u_steps`/`v_steps`/`major_radius`/`minor_radius` (torus), `lobes`/`u_steps`/`v_steps`/`scale`/`tube_radius` (knot), `latitude`/`longitude` (world, amiga).
 
-Free skybox textures: https://freestylized.com/all-skybox/
+The scene's background comes from its YAML. Once the user picks a background in the UI, that choice (`AppState::backgroundOverride`) is applied to every scene loaded afterwards.
 
-### Camera Controls
+### Model loading
 
-Descent-style 6DOF movement with momentum/hysteresis. Right-click drag for orbit mode around the target solid.
+- **OBJ** (`PrefabFactory::buildObj`, tinyobjloader): triangulates, loads MTL materials and diffuse/specular/shininess textures (paths relative to the OBJ, backslashes normalized to `/`), flips V to match stb_image, generates planar UVs if missing, computes normals if missing, scales the model to radius 400. Returns whether the file had normals.
+- **ASC** (`PrefabFactory::buildAsc`): 3D Studio ASCII "Vertex list / Face list" format; planar UVs; faces with out-of-range indices are skipped.
 
-### OBJ Model Loading
+## Controls
 
-The `ObjLoader` class (`src/objects/objLoader.cpp`) loads Wavefront OBJ files using the rapidobj library.
-
-**Features**:
-- Parses OBJ geometry (vertices, normals, texture coordinates)
-- Automatically triangulates n-gon faces
-- Loads associated MTL material files
-- Supports texture maps (diffuse, specular, normal)
-- Handles UV coordinates outside [0,1] range (texture tiling)
-
-**Usage**:
-```cpp
-auto model = std::make_unique<ObjLoader>();
-model->setup("resources/model.obj");
-```
+- **Camera (Descent-style 6DOF, with inertia):** arrows / keypad 8-2-4-6 pitch and yaw, Q/E (keypad 7/9) roll, A forward, Z back. Movement depends on `dt`; `speed`, `sensitivity` and `eagerness` are per 60 Hz frame.
+- **Right-drag:** orbit around the selected solid (the orbit starts from the current camera position). **Wheel:** zoom toward the orbit target. **Left-click:** select the nearest solid within 28 px of its projected center.
+- **Esc:** quit. Keys are ignored while ImGui wants the keyboard: click on the scene to give the camera the keyboard back.
 
 ## Dependencies
 
-- SDL3 (fetched via CMake FetchContent)
-- rapidobj (fetched via CMake FetchContent) - Fast OBJ file parser
-- yaml-cpp (fetched via CMake FetchContent) - YAML scene file parsing
-- Dear ImGui (in `src/vendor/imgui/`)
-- stb_image (in `src/vendor/nothings/`) - Image loading (PNG, JPG, BMP, TGA, etc.)
-- Google Test (fetched via CMake FetchContent for testing)
-- C++17 standard required
+- SDL3 `release-3.4.0` (FetchContent)
+- render3d (FetchContent, pinned commit)
+- Google Test v1.14.0 (FetchContent, tests only)
+- Vendored in `src/vendor/`: Dear ImGui (+ SDL3/SDL_Renderer backends), stb_image, tinyobjloader, tiny_yaml (minimal YAML parser; its `YAML::Exception` derives from `std::runtime_error`)
+- C++17

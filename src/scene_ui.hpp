@@ -5,6 +5,9 @@
 #include "scenes/scene_factory.hpp"
 #include "vendor/imgui/imgui.h"
 
+#include <cstdio>
+#include <exception>
+#include <string>
 #include <vector>
 
 
@@ -12,24 +15,48 @@ using namespace render3d;
 
 namespace SceneUI {
 
+// Loads the scene at `index` and makes it current. On failure (missing file,
+// malformed YAML, unknown types...) the current scene is kept, the error is
+// stored in state.sceneLoadError and false is returned.
+inline bool tryLoadScene(AppState& state, int index, Screen screen) {
+    try {
+        auto newScene = SceneFactory::createSceneByIndex(index, screen);
+        if (!newScene) {
+            state.sceneLoadError = "No scene with index " + std::to_string(index) +
+                                   " (scenes are read from " + SCENES_PATH + ")";
+        } else {
+            newScene->setup();
+            if (state.backgroundOverride) {
+                newScene->backgroundType = *state.backgroundOverride;
+                newScene->setBackground(BackgroundFactory::create(newScene->backgroundType));
+            }
+            state.scene = std::move(newScene);
+            state.currentSceneIndex = index;
+            state.sceneLoadError.clear();
+            return true;
+        }
+    } catch (const std::exception& e) {
+        state.sceneLoadError = e.what();
+    }
+    std::fprintf(stderr, "Scene load failed: %s\n", state.sceneLoadError.c_str());
+    return false;
+}
+
 inline void drawSceneSelector(AppState& state, Screen screen) {
-    int currentBackground = static_cast<int>(state.scene->backgroundType);
     const auto& names = SceneFactory::allSceneNames();
     auto itemGetter = [](void* data, int idx) -> const char* {
         auto* v = static_cast<const std::vector<std::string>*>(data);
         return (*v)[idx].c_str();
     };
-    if (ImGui::Combo("Scene", &state.currentSceneIndex, itemGetter,
+    int selectedIndex = state.currentSceneIndex;
+    if (ImGui::Combo("Scene", &selectedIndex, itemGetter,
                      const_cast<void*>(static_cast<const void*>(&names)),
                      SceneFactory::sceneCount())) {
-        auto newScene = SceneFactory::createSceneByIndex(state.currentSceneIndex, screen);
-        if (newScene) {
-            state.scene = std::move(newScene);
-            state.scene->setup();
-            state.scene->backgroundType = static_cast<BackgroundType>(currentBackground);
-            state.scene->setBackground(
-                BackgroundFactory::create(state.scene->backgroundType));
-        }
+        tryLoadScene(state, selectedIndex, screen);
+    }
+    if (!state.sceneLoadError.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Load error: %s",
+                           state.sceneLoadError.c_str());
     }
 }
 
@@ -144,12 +171,15 @@ inline void drawCameraControls(Scene& scene) {
     ImGui::SliderFloat("Pitch/Yaw/Roll Sens", &scene.camera.sensitivity, 0.0f, 10.0f);
 }
 
-inline void drawSceneControls(Scene& scene) {
+inline void drawSceneControls(AppState& state) {
+    Scene& scene = *state.scene;
     int currentBackground = static_cast<int>(scene.backgroundType);
     if (ImGui::Combo("Background", &currentBackground, backgroundNames,
                      IM_ARRAYSIZE(backgroundNames))) {
       scene.backgroundType = static_cast<BackgroundType>(currentBackground);
       scene.setBackground(BackgroundFactory::create(scene.backgroundType));
+      // Keep the user's choice when switching scenes.
+      state.backgroundOverride = scene.backgroundType;
     }
 
     ImGui::Checkbox("Show Axis Helper", &scene.showAxes);

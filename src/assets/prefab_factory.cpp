@@ -1,10 +1,12 @@
 #include "prefab_factory.hpp"
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <regex>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 #include <render3d/constants.hpp>
@@ -51,10 +53,26 @@ namespace {
         )});
     }
 
-    bool isRedTile(float u, float v, int rows, int cols) {
-        int x = static_cast<int>(u * cols);
-        int y = static_cast<int>(v * rows);
-        return (x + y) % 2 == 0;
+    bool isRedTile(int row, int col) {
+        return (row + col) % 2 == 0;
+    }
+
+    // Builds a latitude/longitude sphere patch face from its 4 corners
+    // (v1 = row i col j, v2 = row i+1 col j, v3 = row i col j+1, v4 = row i+1 col j+1).
+    // The first and last rows are the poles, where two corners coincide: emit a
+    // triangle there instead of a quad with a repeated vertex.
+    FaceData sphereFace(int i, int lat, int v1, int v2, int v3, int v4,
+                        const std::string& materialKey) {
+        FaceData face;
+        if (i == 0) {
+            face.face.vertexIndices = { v4, v2, v1 };        // v3 == north pole == v1
+        } else if (i == lat - 1) {
+            face.face.vertexIndices = { v2, v1, v3 };        // v4 == south pole == v2
+        } else {
+            face.face.vertexIndices = { v4, v2, v1, v3 };
+        }
+        face.face.materialKey = materialKey;
+        return face;
     }
 
     void setVertexNormalsToPosition(MeshComponent& mesh) {
@@ -116,6 +134,7 @@ namespace PrefabFactory {
         MeshSystem::updateRadius(mesh);
     }
 
+    // Note: `size` is the half-extent; the plane spans [-size, +size] on X and Y.
     void buildPlane(MeshComponent& mesh, MaterialComponent& material, float size) {
         const float half = size;
 
@@ -335,16 +354,8 @@ namespace PrefabFactory {
                 int v3 = row1 + j + 1;
                 int v4 = row2 + j + 1;
 
-                std::string color = isRedTile(j / (float)lon, i / (float)lat, lat, lon)
-                    ? "red" : "white";
-
-                FaceData face;
-                face.face.vertexIndices.push_back(v4);
-                face.face.vertexIndices.push_back(v2);
-                face.face.vertexIndices.push_back(v1);
-                face.face.vertexIndices.push_back(v3);
-                face.face.materialKey = color;
-                faces.push_back(face);
+                faces.push_back(sphereFace(i, lat, v1, v2, v3, v4,
+                                           isRedTile(i, j) ? "red" : "white"));
             }
         }
 
@@ -356,21 +367,22 @@ namespace PrefabFactory {
 
     void buildAmiga(MeshComponent& mesh, MaterialComponent& material,
                     int lat, int lon) {
-        std::vector<VertexData> vertices;
-        vertices.resize((lat + 1) * lon);
-        mesh.vertexData = vertices;
+        // lon + 1 columns: the last one duplicates the first position with
+        // u = 1 so the texture does not wrap backwards across the seam.
+        const int cols = lon + 1;
+        mesh.vertexData.assign((lat + 1) * cols, VertexData{});
 
         for (int i = 0; i <= lat; i++) {
             float theta = i * PI / lat;
-            for (int j = 0; j < lon; j++) {
-                float phi = j * 2 * PI / lon;
+            for (int j = 0; j <= lon; j++) {
+                float phi = (j % lon) * 2 * PI / lon;
                 float x = std::sin(theta) * std::cos(phi);
                 float y = std::cos(theta);
                 float z = std::sin(theta) * std::sin(phi);
-                mesh.vertexData[i * lon + j].vertex = { x, y, z };
-                float u = phi / (2 * PI);
-                float v = theta / PI;
-                mesh.vertexData[i * lon + j].texCoord = { u, v };
+                mesh.vertexData[i * cols + j].vertex = { x, y, z };
+                float u = static_cast<float>(j) / lon;
+                float v = static_cast<float>(i) / lat;
+                mesh.vertexData[i * cols + j].texCoord = { u, v };
             }
         }
 
@@ -380,25 +392,16 @@ namespace PrefabFactory {
         std::vector<FaceData> faces;
         for (int i = 0; i < lat; i++) {
             for (int j = 0; j < lon; j++) {
-                int jNext = (j + 1) % lon;
-                int row1 = i * lon;
-                int row2 = (i + 1) * lon;
+                int row1 = i * cols;
+                int row2 = (i + 1) * cols;
 
                 int v1 = row1 + j;
                 int v2 = row2 + j;
-                int v3 = row1 + jNext;
-                int v4 = row2 + jNext;
+                int v3 = row1 + j + 1;
+                int v4 = row2 + j + 1;
 
-                std::string color = isRedTile(j / (float)lon, i / (float)lat, lat, lon)
-                    ? "red" : "white";
-
-                FaceData face;
-                face.face.vertexIndices.push_back(v4);
-                face.face.vertexIndices.push_back(v2);
-                face.face.vertexIndices.push_back(v1);
-                face.face.vertexIndices.push_back(v3);
-                face.face.materialKey = color;
-                faces.push_back(face);
+                faces.push_back(sphereFace(i, lat, v1, v2, v3, v4,
+                                           isRedTile(i, j) ? "red" : "white"));
             }
         }
 
@@ -626,8 +629,8 @@ namespace PrefabFactory {
 
         tinyobj::ObjReader reader;
         if (!reader.ParseFromFile(filename, config)) {
-            std::cerr << "Failed to parse OBJ file: " << reader.Error() << "\n";
-            return false;
+            throw std::runtime_error("Failed to parse OBJ file '" + filename +
+                                     "': " + reader.Error());
         }
         if (!reader.Warning().empty()) {
             std::cerr << "OBJ warning: " << reader.Warning() << "\n";
@@ -816,9 +819,11 @@ namespace PrefabFactory {
                   MaterialComponent& material) {
         std::ifstream file(filename);
         if (!file.is_open()) {
-            std::cerr << "Failed to open file.\n";
-            return;
+            throw std::runtime_error("Failed to open ASC file '" + filename + "'");
         }
+
+        static const std::regex vertexRegex(R"(Vertex\s+\d+:\s+X:\s+([-.\dEe]+)\s+Y:\s+([-.\dEe]+)\s+Z:\s+([-.\dEe]+))");
+        static const std::regex faceRegex(R"(Face\s+\d+:\s+A:(\d+)\s+B:(\d+)\s+C:(\d+))");
 
         std::string line;
         bool readingVertices = false;
@@ -872,7 +877,6 @@ namespace PrefabFactory {
             if (readingVertices) {
                 if (line.find("Vertex") != std::string::npos) {
                     VertexData vertexData;
-                    std::regex vertexRegex(R"(Vertex\s+\d+:\s+X:\s+([-.\dEe]+)\s+Y:\s+([-.\dEe]+)\s+Z:\s+([-.\dEe]+))");
                     std::smatch match;
 
                     if (std::regex_search(line, match, vertexRegex)) {
@@ -886,7 +890,6 @@ namespace PrefabFactory {
 
             if (readingFaces) {
                 if (line.find("Face") != std::string::npos) {
-                    std::regex faceRegex(R"(Face\s+\d+:\s+A:(\d+)\s+B:(\d+)\s+C:(\d+))");
                     std::smatch match;
 
                     if (std::regex_search(line, match, faceRegex)) {
@@ -904,6 +907,18 @@ namespace PrefabFactory {
         file.close();
 
         int num_vertex = static_cast<int>(vertices.size());
+
+        // Drop faces that reference vertices that do not exist.
+        const auto badFace = [num_vertex](const FaceData& f) {
+            return std::any_of(f.face.vertexIndices.begin(), f.face.vertexIndices.end(),
+                               [num_vertex](int idx) { return idx < 0 || idx >= num_vertex; });
+        };
+        const size_t facesBefore = faces.size();
+        faces.erase(std::remove_if(faces.begin(), faces.end(), badFace), faces.end());
+        if (faces.size() != facesBefore) {
+            std::cerr << filename << ": skipped " << (facesBefore - faces.size())
+                      << " faces with out-of-range vertex indices\n";
+        }
         int num_faces = static_cast<int>(faces.size());
 
         std::cout << "Total vertices: " << num_vertex << "\n";
@@ -911,21 +926,28 @@ namespace PrefabFactory {
 
         mesh.vertexData = vertices;
 
-        float x_min = 0.0f;
-        float y_min = 0.0f;
-        float x_max = 0.0f;
-        float y_max = 0.0f;
+        if (!mesh.vertexData.empty()) {
+            float x_min = mesh.vertexData[0].vertex.x;
+            float y_min = mesh.vertexData[0].vertex.y;
+            float x_max = x_min;
+            float y_max = y_min;
 
-        for (auto& vertex : mesh.vertexData) {
-            if (vertex.vertex.x < x_min) x_min = vertex.vertex.x;
-            if (vertex.vertex.y < y_min) y_min = vertex.vertex.y;
-            if (vertex.vertex.x > x_max) x_max = vertex.vertex.x;
-            if (vertex.vertex.y > y_max) y_max = vertex.vertex.y;
-        }
+            for (const auto& vertex : mesh.vertexData) {
+                x_min = std::min(x_min, vertex.vertex.x);
+                y_min = std::min(y_min, vertex.vertex.y);
+                x_max = std::max(x_max, vertex.vertex.x);
+                y_max = std::max(y_max, vertex.vertex.y);
+            }
 
-        for (auto& vertex : mesh.vertexData) {
-            vertex.texCoord.x = (vertex.vertex.x - x_min) / (x_max - x_min);
-            vertex.texCoord.y = (vertex.vertex.y - y_min) / (y_max - y_min);
+            float rangeX = x_max - x_min;
+            float rangeY = y_max - y_min;
+            if (rangeX < 0.0001f) rangeX = 1.0f;
+            if (rangeY < 0.0001f) rangeY = 1.0f;
+
+            for (auto& vertex : mesh.vertexData) {
+                vertex.texCoord.x = (vertex.vertex.x - x_min) / rangeX;
+                vertex.texCoord.y = (vertex.vertex.y - y_min) / rangeY;
+            }
         }
 
         mesh.faceData = faces;

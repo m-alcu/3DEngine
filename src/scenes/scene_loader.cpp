@@ -154,7 +154,6 @@ Entity SceneLoader::parseEntity(const YAML::Node& node, Scene& scene) {
     MaterialComponent material{};
     RenderComponent render{};
     NameComponent name{};
-    bool isLight = false;
 
     if (type == "obj_loader") {
         std::string file = node["file"].as<std::string>();
@@ -213,7 +212,12 @@ Entity SceneLoader::parseEntity(const YAML::Node& node, Scene& scene) {
     parsePosition(node, transform);
 
     if (node["shading"]) {
-        render.shading = parseShading(node["shading"].as<std::string>());
+        const std::string shading = node["shading"].as<std::string>();
+        render.shading = parseShading(shading);
+        // Blinn-Phong is not a per-solid shading mode: the renderer switches the
+        // Phong specular term to Blinn-Phong for the whole scene.
+        if (shading.find("blinn_phong") != std::string::npos)
+            scene.blinnPhong = true;
     }
 
     if (node["rotation_enabled"]) {
@@ -231,7 +235,6 @@ Entity SceneLoader::parseEntity(const YAML::Node& node, Scene& scene) {
         parseLight(node["light"], lc.light);
         scene.registry.lights().add(entity, std::move(lc));
         scene.registry.shadows().add(entity, ShadowComponent{});
-        isLight = true;
     }
 
     if (node["emissive_color"])
@@ -287,6 +290,8 @@ std::unique_ptr<Scene> SceneLoader::loadFromFile(const std::string& yamlPath,
         scene->pcfRadius = sceneNode["pcf_radius"].as<int>();
     if (sceneNode["depth_sort_enabled"])
         scene->depthSortEnabled = sceneNode["depth_sort_enabled"].as<bool>();
+    if (sceneNode["blinn_phong"])
+        scene->blinnPhong = sceneNode["blinn_phong"].as<bool>();
     if (sceneNode["show_axes"])
         scene->showAxes = sceneNode["show_axes"].as<bool>();
     if (sceneNode["background"]) {

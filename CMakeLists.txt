@@ -1,7 +1,19 @@
 cmake_minimum_required(VERSION 3.28)
 project(3DEngine)
 
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/bin)
+# A software rasterizer is unusably slow without optimization: default to
+# Release on single-config generators when no build type was given.
+get_property(IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT IS_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# Executables go to <build>/bin, or <build>/bin/<Config> on multi-config generators.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+foreach(OUTPUTCONFIG ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER ${OUTPUTCONFIG} OUTPUTCONFIG_UPPER)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${OUTPUTCONFIG_UPPER} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${OUTPUTCONFIG})
+endforeach()
 
 include(FetchContent)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
@@ -11,49 +23,41 @@ FetchContent_Declare(
     SDL3
     GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
     GIT_TAG release-3.4.0
-    GIT_SHALLOW FALSE
+    GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(SDL3)
 
 # render3d — the software rendering library (extracted from this project).
-# For local development the sibling checkout is used directly. To consume from a
-# remote instead, replace SOURCE_DIR with GIT_REPOSITORY/GIT_TAG, e.g.:
-#   FetchContent_Declare(render3d GIT_REPOSITORY <url> GIT_TAG main)
-# and optionally override locally with -DFETCHCONTENT_SOURCE_DIR_RENDER3D=<path>.
+# Pinned to a commit so builds are reproducible; bump GIT_TAG to update.
+# To develop against the sibling checkout instead, configure with:
+#   cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_RENDER3D=../render3d
 FetchContent_Declare(
     render3d
     GIT_REPOSITORY https://github.com/m-alcu/render3d.git
-    GIT_TAG master
+    GIT_TAG f11a6e6a398a90068e49739380da7e123c586ad1
 )
 FetchContent_MakeAvailable(render3d)
 
 # Application-side sources only — the renderer now lives in the render3d library.
-set(SRC_DIRS src src/vendor/imgui src/vendor/nothings src/vendor/tinyobjloader src/scenes src/assets)
-
-set(SRC_FILES "")
-foreach(dir ${SRC_DIRS})
-    file(GLOB_RECURSE DIR_SRC CONFIGURE_DEPENDS ${dir}/*.cpp)
-    list(APPEND SRC_FILES ${DIR_SRC})
-endforeach()
-
-
-message(STATUS "SRC_FILES: ${SRC_FILES}")
+# (GLOB_RECURSE on src/ already picks up every subdirectory, vendor/ included.)
+file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS src/*.cpp)
+set(VENDOR_SRC_FILES ${SRC_FILES})
+list(FILTER VENDOR_SRC_FILES INCLUDE REGEX "/src/vendor/")
 
 add_executable(3DEngine ${SRC_FILES})
 
-# Properly handle multi-config (Visual Studio style) output folders
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# Warnings for our own code; third-party code in src/vendor is compiled quietly.
+if(MSVC)
+    target_compile_options(3DEngine PRIVATE /W4)
+    set_source_files_properties(${VENDOR_SRC_FILES} PROPERTIES COMPILE_OPTIONS "/W0")
+else()
+    target_compile_options(3DEngine PRIVATE -Wall -Wextra)
+    set_source_files_properties(${VENDOR_SRC_FILES} PROPERTIES COMPILE_OPTIONS "-w")
+endif()
 
-# Ensure each configuration type has its own folder under bin/
-foreach(OUTPUTCONFIG ${CMAKE_CONFIGURATION_TYPES})
-    string(TOUPPER ${OUTPUTCONFIG} OUTPUTCONFIG_UPPER)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${OUTPUTCONFIG_UPPER} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${OUTPUTCONFIG})
-endforeach()
-
-
-# Copy the resources folder to the binary directory
+# Copy the resources folder next to the binary (only files that changed).
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
     ${CMAKE_SOURCE_DIR}/resources
     $<TARGET_FILE_DIR:${PROJECT_NAME}>/resources
 )
