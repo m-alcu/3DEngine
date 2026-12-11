@@ -34,7 +34,7 @@ FetchContent_MakeAvailable(SDL3)
 FetchContent_Declare(
     render3d
     GIT_REPOSITORY https://github.com/m-alcu/render3d.git
-    GIT_TAG f11a6e6a398a90068e49739380da7e123c586ad1
+    GIT_TAG 37d8efac71c065332fd9abaedb8142e55be71015
 )
 FetchContent_MakeAvailable(render3d)
 

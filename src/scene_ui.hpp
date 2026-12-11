@@ -162,7 +162,8 @@ inline void drawSolidControls(Scene& scene) {
     if (lightComponent) {
       ImGui::Separator();
       ImGui::Text("Light Source");
-      ImGui::SliderFloat("Light Intensity", &lightComponent->light.intensity, 0.0f, 100.0f);
+      ImGui::SliderFloat("Light Intensity", &lightComponent->light.intensity, 0.01f, 10000.0f,
+                         "%.2f", ImGuiSliderFlags_Logarithmic);
     }
 }
 

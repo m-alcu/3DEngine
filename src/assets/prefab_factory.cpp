@@ -648,9 +648,9 @@ namespace PrefabFactory {
 
         Material defaultMaterial = initMaterialWithTexture(
             properties,
-            slib::vec3{0.1f, 0.1f, 0.1f},
-            slib::vec3{0.8f, 0.8f, 0.8f},
-            slib::vec3{1.0f, 1.0f, 1.0f},
+            slib::vec3{0x1a, 0x1a, 0x1a},
+            slib::vec3{0xcc, 0xcc, 0xcc},
+            slib::vec3{0xff, 0xff, 0xff},
             std::string(RES_PATH + defaultTexturePath),
             TextureFilter::NEIGHBOUR
         );
@@ -660,14 +660,22 @@ namespace PrefabFactory {
             const auto& mat = mats[i];
             Material m{};
 
+            // render3d colours are 0..255; MTL colours are 0..1. Exporters
+            // usually write Ka = 1 (white), which the renderer would add as
+            // full-strength ambient light, so ambient is scaled down further.
+            constexpr float kColorScale = 255.0f;
+            constexpr float kAmbientScale = 0.05f * kColorScale;
             m.Ns = mat.shininess;
-            m.Ka = { mat.ambient[0], mat.ambient[1], mat.ambient[2] };
-            m.Kd = { mat.diffuse[0], mat.diffuse[1], mat.diffuse[2] };
-            m.Ks = { mat.specular[0], mat.specular[1], mat.specular[2] };
-            m.Ke = { mat.emission[0], mat.emission[1], mat.emission[2] };
+            m.Ka = { mat.ambient[0] * kAmbientScale, mat.ambient[1] * kAmbientScale, mat.ambient[2] * kAmbientScale };
+            m.Kd = { mat.diffuse[0] * kColorScale, mat.diffuse[1] * kColorScale, mat.diffuse[2] * kColorScale };
+            m.Ks = { mat.specular[0] * kColorScale, mat.specular[1] * kColorScale, mat.specular[2] * kColorScale };
+            m.Ke = { mat.emission[0] * kColorScale, mat.emission[1] * kColorScale, mat.emission[2] * kColorScale };
             m.Ni = mat.ior;
             m.d = mat.dissolve;
-            m.illum = mat.illum;
+            // MTL illumination models (0 = colour, 1 = diffuse, 2 = + specular, ...)
+            // do not map onto render3d, where illum == 1 marks an unlit emissive
+            // material: keep MTL materials lit.
+            m.illum = 0;
 
                 auto resolveTexPath = [&](const std::string& name) {
                 std::string normalized = name;

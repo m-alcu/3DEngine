@@ -132,6 +132,9 @@ private:
         // The camera may have moved since the orbit was last set up: start
         // the orbit from where the camera is now instead of jumping back.
         syncOrbitWithCamera(*scene);
+        // Align pitch/yaw/roll with the orbit (look-at) view right away, so the
+        // background and the view after releasing the button match it.
+        scene->camera.applyOrbit();
         rotationMomentum = slib::vec3{0.0f, 0.0f, 0.0f};
         movementMomentum = slib::vec3{0.0f, 0.0f, 0.0f};
         SDL_GetMouseState(&lastMouseX, &lastMouseY);

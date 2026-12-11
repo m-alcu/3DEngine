@@ -86,6 +86,8 @@ A software 3D renderer (no GPU/OpenGL). The project is split in two:
 | `assets/prefab_factory.*` | Builds meshes/materials: cube, plane, torus, knot, world, amiga, tetrakis, icosahedron, test, OBJ, ASC. |
 | `assets/texture_loader.*`, `cubemap_loader.hpp`, `background_factory.*` | Image loading (stb_image) and background construction. |
 
+Auto-rotation speeds (`rotation_speed`, `incXangle/incYangle`) are degrees per 60 Hz frame and are scaled by `dt`, like orbits.
+
 Frame presentation: render3d writes ARGB8888 pixels into `scene->pixels`; the app uploads them to a streaming SDL texture (nearest-neighbour scaling) and draws it letterboxed so the aspect ratio is preserved, then draws ImGui on top.
 
 ### render3d (library)
@@ -105,7 +107,13 @@ Frame presentation: render3d writes ARGB8888 pixels into `scene->pixels`; the ap
 
 ### Lighting and shadows
 
-Any entity with a `LightComponent` (Directional, Point or Spot: color, intensity, direction, radius, inner/outer cutoff) is a light; its position comes from its transform. Each light also gets a `ShadowComponent` with its own shadow map (cubemap shadows optional for point lights) and PCF filtering (radius 0/1/2). ImGui exposes shadows on/off, PCF radius, shadow map overlay, cubemap shadows, cube slope bias and per-light intensity.
+Any entity with a `LightComponent` (Directional, Point or Spot: color, intensity, direction, radius, inner/outer cutoff) is a light; its position comes from its transform.
+
+- `direction` is the direction the light **travels** (from the light towards the scene) for both directional and spot lights: `[0, -1, 0]` shines downwards.
+- Brightness is linear in `intensity`: shaders use `color * intensity * attenuation * shadow`, and `Light::getAttenuation()` returns only the distance/cone falloff in [0, 1].
+- Material colours (`Ka`, `Kd`, `Ks`, `Ke`) are in the 0..255 range. `Material::illum == 1` means an unlit emissive material (drawn with `Ke` by the Flat effect); the OBJ loader never sets it from MTL `illum`.
+- Specular terms use the real view vector (`camera.pos - worldPos`). Textured effects add an ambient term `texture * Ka / 255`.
+- Pixel shaders iterate `scene.frameLights` (built once per frame by `Scene::collectFrameLights()`), not the registry. Each light also gets a `ShadowComponent` with its own shadow map (cubemap shadows optional for point lights) and PCF filtering (radius 0/1/2). ImGui exposes shadows on/off, PCF radius, shadow map overlay, cubemap shadows, cube slope bias and per-light intensity.
 
 ## Scene YAML format
 
@@ -147,7 +155,8 @@ scene:
       light:
         type: point             # directional | point | spot
         color: [1.0, 0.0, 0.0]
-        intensity: 4.0
+        intensity: 4.0          # linear
+        # direction: [0.0, -1.0, 0.0]   # directional/spot: direction the light travels
       orbit:
         center: [0.0, 0.0, -400.0]
         radius: 400.0
@@ -162,13 +171,13 @@ The scene's background comes from its YAML. Once the user picks a background in 
 
 ### Model loading
 
-- **OBJ** (`PrefabFactory::buildObj`, tinyobjloader): triangulates, loads MTL materials and diffuse/specular/shininess textures (paths relative to the OBJ, backslashes normalized to `/`), flips V to match stb_image, generates planar UVs if missing, computes normals if missing, scales the model to radius 400. Returns whether the file had normals.
+- **OBJ** (`PrefabFactory::buildObj`, tinyobjloader): triangulates, loads MTL materials (colours scaled from 0..1 to 0..255; `Ka` additionally scaled by 0.05 because exporters write `Ka 1`) and diffuse/specular/shininess textures (paths relative to the OBJ, backslashes normalized to `/`), flips V to match stb_image, generates planar UVs if missing, computes normals if missing, scales the model to radius 400. Returns whether the file had normals.
 - **ASC** (`PrefabFactory::buildAsc`): 3D Studio ASCII "Vertex list / Face list" format; planar UVs; faces with out-of-range indices are skipped.
 
 ## Controls
 
 - **Camera (Descent-style 6DOF, with inertia):** arrows / keypad 8-2-4-6 pitch and yaw, Q/E (keypad 7/9) roll, A forward, Z back. Movement depends on `dt`; `speed`, `sensitivity` and `eagerness` are per 60 Hz frame.
-- **Right-drag:** orbit around the selected solid (the orbit starts from the current camera position). **Wheel:** zoom toward the orbit target. **Left-click:** select the nearest solid within 28 px of its projected center.
+- **Right-drag:** orbit around the selected solid (the orbit starts from the current camera position; `Camera::applyOrbit()` is called on entry so pitch/yaw match the look-at view and roll is cleared). **Wheel:** zoom toward the orbit target. **Left-click:** select the nearest solid within 28 px of its projected center.
 - **Esc:** quit. Keys are ignored while ImGui wants the keyboard: click on the scene to give the camera the keyboard back.
 
 ## Dependencies

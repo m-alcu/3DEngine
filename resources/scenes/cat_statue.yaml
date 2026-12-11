@@ -23,7 +23,7 @@ scene:
       light:
         type: point
         color: [1.0, 1.0, 1.0]
-        intensity: 8.0
+        intensity: 64.0
       orbit:
         center: [0.0, 200.0, -500.0]
         radius: 500.0

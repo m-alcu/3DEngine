@@ -41,7 +41,7 @@ scene:
       light:
         type: spot
         color: [0.0, 1.0, 0.0]
-        intensity: 5.0
+        intensity: 25.0
         direction: [0.0, 0.0, -1.0]
       orbit:
         center: [0.0, 0.0, -400.0]
